@@ -179,6 +179,38 @@ model_list:
       model: openrouter/anthropic/claude-haiku-4-5
       api_key: os.environ/OPENROUTER_API_KEY
 
+  # ── OpenRouter free-tier non-Anthropic routes (Phase 4 — Matheus's fork) ───
+  # Added for the Phase 4 Decepticon integration. The upstream litellm.yaml
+  # only registers openrouter/anthropic/claude-* entries; per-agent allocation
+  # in our .env points at DeepSeek R1 (reasoning), Llama 3.3 70B (safe agents),
+  # Hermes 3 405B (offensive — zero-censura primary), and Dolphin Mistral 24B
+  # Venice Edition (offensive fallback). Without these entries LiteLLM's proxy
+  # returns model_not_found for the openrouter/<vendor>/<model>:free strings.
+  #
+  # api_base is implicit (LiteLLM resolves https://openrouter.ai/api/v1 from
+  # the openrouter/ prefix). Q3 from research is validated post-smoke; Q6 is
+  # moot for our key (paid OpenRouter, not free tier — confirmed via
+  # /v1/auth/key returning is_free_tier=false).
+  - model_name: openrouter/deepseek/deepseek-r1:free
+    litellm_params:
+      model: openrouter/deepseek/deepseek-r1:free
+      api_key: os.environ/OPENROUTER_API_KEY
+
+  - model_name: openrouter/meta-llama/llama-3.3-70b-instruct:free
+    litellm_params:
+      model: openrouter/meta-llama/llama-3.3-70b-instruct:free
+      api_key: os.environ/OPENROUTER_API_KEY
+
+  - model_name: openrouter/nousresearch/hermes-3-llama-3.1-405b:free
+    litellm_params:
+      model: openrouter/nousresearch/hermes-3-llama-3.1-405b:free
+      api_key: os.environ/OPENROUTER_API_KEY
+
+  - model_name: openrouter/cognitivecomputations/dolphin-mistral-24b-venice-edition:free
+    litellm_params:
+      model: openrouter/cognitivecomputations/dolphin-mistral-24b-venice-edition:free
+      api_key: os.environ/OPENROUTER_API_KEY
+
   # ── Nvidia NIM ─────────────────────────────────────────────────────
   - model_name: nvidia_nim/meta/llama-3.3-70b-instruct
     litellm_params:
@@ -258,6 +290,11 @@ litellm_settings:
     # OpenRouter mirrors of the Anthropic models
     - {"openrouter/anthropic/claude-opus-4-7": ["openrouter/anthropic/claude-sonnet-4-6"]}
     - {"openrouter/anthropic/claude-sonnet-4-6": ["openrouter/anthropic/claude-haiku-4-5"]}
+    # OpenRouter free-tier offensive fallback (Phase 4 — Matheus's fork).
+    # Hermes 3 405B is the zero-censura primary for offensive agents; Dolphin
+    # Mistral 24B Venice Edition is the secondary if Hermes drops tool calls
+    # or hits 429. Both are :free routes — no paid tier escalation here.
+    - {"openrouter/nousresearch/hermes-3-llama-3.1-405b:free": ["openrouter/cognitivecomputations/dolphin-mistral-24b-venice-edition:free"]}
     # OpenAI direct API
     - {"openai/gpt-5.5": ["openai/gpt-5.4"]}
     - {"openai/gpt-5.4": ["openai/gpt-5-nano"]}
