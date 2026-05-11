@@ -37,6 +37,11 @@ is intentionally NOT a sub-agent here: the launcher routes to its standalone
 assistant when document generation is needed.
 """
 
+import logging
+import os
+import sys
+from pathlib import Path
+
 from deepagents.middleware.patch_tool_calls import PatchToolCallsMiddleware
 from deepagents.middleware.subagents import CompiledSubAgent, SubAgentMiddleware
 from deepagents.middleware.summarization import create_summarization_middleware
@@ -55,6 +60,85 @@ from decepticon.middleware import (
     OPPLANMiddleware,
     SkillsMiddleware,
 )
+
+
+# ============================================================================
+# Phase 4 hardening (Matheus's fork, branch phase4-hardening).
+# See decepticon-config/notes/runtime-decisions.md and security-review.md.
+# ============================================================================
+_PHASE4_LOG = logging.getLogger(__name__)
+
+
+def _resolve_phase4_config() -> Path | None:
+    """Sentinel walk: find first ancestor containing both .planning/ and
+    decepticon-config/. Survives upstream restructures that would shift a
+    hard-coded parents[N] off-target."""
+    here = Path(__file__).resolve()
+    for parent in [here.parent, *here.parents]:
+        candidate = parent / "decepticon-config"
+        if candidate.is_dir() and (parent / ".planning").is_dir():
+            return candidate
+    return None
+
+
+_PHASE4_CONFIG = _resolve_phase4_config()
+if _PHASE4_CONFIG and str(_PHASE4_CONFIG.parent) not in sys.path:
+    # We insert the PARENT (Agente_RedTeam/) so the hyphenated `decepticon-config/`
+    # is reachable via the `decepticon_config.middleware` namespace shim that
+    # decepticon-config/tests/conftest.py installs. Direct production loading
+    # uses a sys.modules alias (set below) for the same effect outside tests.
+    sys.path.insert(0, str(_PHASE4_CONFIG.parent))
+
+try:
+    if _PHASE4_CONFIG is not None:
+        # Production loading path: install the decepticon_config.middleware
+        # namespace mapping in sys.modules so the hyphenated directory works.
+        import importlib.util
+        import types as _types
+
+        if "decepticon_config" not in sys.modules:
+            _pkg = _types.ModuleType("decepticon_config")
+            _pkg.__path__ = [str(_PHASE4_CONFIG)]
+            sys.modules["decepticon_config"] = _pkg
+
+        _mw_dir = _PHASE4_CONFIG / "middleware"
+        if "decepticon_config.middleware" not in sys.modules and _mw_dir.is_dir():
+            _init = _mw_dir / "__init__.py"
+            if _init.is_file():
+                _spec = importlib.util.spec_from_file_location(
+                    "decepticon_config.middleware",
+                    str(_init),
+                    submodule_search_locations=[str(_mw_dir)],
+                )
+                _mod = importlib.util.module_from_spec(_spec)
+                sys.modules["decepticon_config.middleware"] = _mod
+                _spec.loader.exec_module(_mod)
+
+    from decepticon_config.middleware.disabled_agents import (  # noqa: E402
+        filter_subagents as _filter_subagents,
+    )
+    from decepticon_config.middleware.disabled_agents import (  # noqa: E402
+        parse_disabled_agents as _parse_disabled_agents,
+    )
+    from decepticon_config.middleware.plan_only_mode import PlanOnlyModeMiddleware  # noqa: E402
+    from decepticon_config.middleware.tier_killswitch import TierKillSwitchMiddleware  # noqa: E402
+
+    _PHASE4_HARDENING = True
+    _PHASE4_LOG.info("Phase 4 hardening loaded from %s", _PHASE4_CONFIG)
+except ImportError as exc:
+    _PHASE4_HARDENING = False
+    _PHASE4_LOG.warning(
+        "Phase 4 hardening NOT loaded (decepticon-config import failed: %s). "
+        "Continuing without TierKillSwitch/PlanOnly middleware.",
+        exc,
+    )
+
+    # Fallback no-ops so the rest of this module keeps loading.
+    def _parse_disabled_agents(_env_value):
+        return set()
+
+    def _filter_subagents(subagents, _disabled):
+        return subagents
 
 
 def create_decepticon_agent():
@@ -199,14 +283,49 @@ def create_decepticon_agent():
         ),
     ]
 
+    # ------------------------------------------------------------------
+    # Phase 4 Layer 1: DECEPTICON_DISABLED_AGENTS env-var filter.
+    # bin/decepticon launcher auto-populates this from the matched scope.json
+    # target's disabled_specialists list. Unknown names silently ignored
+    # (see _parse_disabled_agents for the logger.warning path).
+    # ------------------------------------------------------------------
+    _disabled = _parse_disabled_agents(os.environ.get("DECEPTICON_DISABLED_AGENTS"))
+    if _disabled:
+        before = [getattr(a, "name", "?") for a in subagents]
+        subagents = _filter_subagents(subagents, _disabled)
+        _PHASE4_LOG.info(
+            "DECEPTICON_DISABLED_AGENTS filtered subagents: before=%s disabled=%s after=%s",
+            before,
+            sorted(_disabled),
+            [getattr(a, "name", "?") for a in subagents],
+        )
+
     # Assemble middleware stack
-    middleware = [
+    # ------------------------------------------------------------------
+    # Phase 4 Layer 3 + 4: PlanOnlyModeMiddleware + TierKillSwitchMiddleware.
+    # Inserted BEFORE SubAgentMiddleware so they see the task() delegation
+    # tool calls and tool calls dispatched downstream (per
+    # decepticon-config/notes/architecture-map.md section 3).
+    # ------------------------------------------------------------------
+    middleware: list = [
         EngagementContextMiddleware(),
-        SkillsMiddleware(backend=backend, sources=["/skills/decepticon/", "/skills/shared/"]),
-        FilesystemMiddleware(backend=backend),
-        SubAgentMiddleware(backend=backend, subagents=subagents),
-        OPPLANMiddleware(),
     ]
+    if _PHASE4_HARDENING:
+        middleware.append(PlanOnlyModeMiddleware())
+    middleware.extend(
+        [
+            SkillsMiddleware(backend=backend, sources=["/skills/decepticon/", "/skills/shared/"]),
+            FilesystemMiddleware(backend=backend),
+        ]
+    )
+    if _PHASE4_HARDENING:
+        middleware.append(TierKillSwitchMiddleware())
+    middleware.extend(
+        [
+            SubAgentMiddleware(backend=backend, subagents=subagents),
+            OPPLANMiddleware(),
+        ]
+    )
     if fallback_models:
         middleware.append(ModelFallbackMiddleware(*fallback_models))
     middleware.extend(
